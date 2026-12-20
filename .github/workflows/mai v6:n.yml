@@ -1,0 +1,206 @@
+name: Import and Commit Julie Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive:
+        description: "ZIP file already uploaded to the repository root"
+        required: true
+        default: "Julie_Source_Audited_Package_2026-12-20.zip"
+        type: string
+      commit_message:
+        description: "Commit message"
+        required: true
+        default: "Import audited Julie source package"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: julie-package-import-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  import-and-commit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Validate and extract package safely
+        env:
+          ARCHIVE: ${{ inputs.archive }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import os
+          import stat
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          archive = Path(os.environ["ARCHIVE"])
+          if not archive.is_file():
+              raise SystemExit(
+                  f"ZIP not found: {archive}. Upload the ZIP to the repository root first."
+              )
+          if archive.suffix.lower() != ".zip":
+              raise SystemExit("The selected archive must have a .zip extension.")
+
+          root = Path.cwd().resolve()
+          required = {"BACKEND", "WEB", "ANDROID", "SHARED"}
+          seen_top = set()
+          extracted = 0
+
+          with zipfile.ZipFile(archive) as zf:
+              bad = zf.testzip()
+              if bad:
+                  raise SystemExit(f"ZIP integrity check failed at: {bad}")
+
+              for info in zf.infolist():
+                  raw = info.filename.replace("\\", "/")
+                  rel = PurePosixPath(raw)
+
+                  if rel.is_absolute() or not rel.parts or ".." in rel.parts:
+                      raise SystemExit(f"Unsafe ZIP path rejected: {raw}")
+
+                  # Keep the importer workflow itself intact. Other package files,
+                  # including the Julie CI workflow, may be imported.
+                  if raw == ".github/workflows/import-julie.yml":
+                      continue
+
+                  # Never import repository metadata, local secrets, databases,
+                  # installed dependencies, generated builds, or user uploads.
+                  blocked = {
+                      ".git", "node_modules", ".next", "dist", "build",
+                      "uploads", "storage", "data"
+                  }
+                  if any(part in blocked for part in rel.parts):
+                      continue
+                  if any(
+                      part == ".env" or part.startswith(".env.")
+                      for part in rel.parts
+                  ):
+                      continue
+                  if rel.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
+                      continue
+
+                  mode = info.external_attr >> 16
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"Symbolic link rejected: {raw}")
+
+                  if rel.parts:
+                      seen_top.add(rel.parts[0])
+
+                  destination = (root / Path(*rel.parts)).resolve()
+                  if root != destination and root not in destination.parents:
+                      raise SystemExit(f"ZIP path escapes repository: {raw}")
+
+                  if info.is_dir():
+                      destination.mkdir(parents=True, exist_ok=True)
+                      continue
+
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  with zf.open(info) as source, destination.open("wb") as target:
+                      target.write(source.read())
+                  extracted += 1
+
+          missing = required - seen_top
+          if missing:
+              raise SystemExit(
+                  "This does not look like the Julie package. Missing top-level "
+                  "folders: " + ", ".join(sorted(missing))
+              )
+
+          print(f"Safely extracted {extracted} files from {archive.name}.")
+          PY
+
+      - name: Check required Julie files
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f BACKEND/package.json
+          test -f BACKEND/server/index.ts
+          test -f WEB/public/index.html
+          test -d ANDROID/JulieAndroid
+          echo "Required Julie source paths are present."
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.18.0
+
+      - name: Run Julie backend tests
+        working-directory: BACKEND
+        run: npm test
+
+      - name: Build Julie Docker image
+        run: docker build -t julie-ci .
+
+      - name: Set up Java for Android
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK components
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build Android debug APK
+        run: gradle -p ANDROID/JulieAndroid --no-daemon assembleDebug
+
+      - name: Upload Android debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: julie-android-debug-apk
+          path: ANDROID/JulieAndroid/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Configure Git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Commit imported source
+        env:
+          COMMIT_MESSAGE: ${{ inputs.commit_message }}
+          ARCHIVE: ${{ inputs.archive }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Do not commit the uploaded ZIP or any local secrets/databases.
+          git add -A
+          git reset --quiet -- "$ARCHIVE" || true
+
+          if git diff --cached --quiet; then
+            echo "No source changes to commit."
+            exit 0
+          fi
+
+          # Fail rather than commit common secret or local-data files.
+          if git diff --cached --name-only | grep -E '(^|/)(\.env($|\.)|.*\.(db|sqlite|sqlite3)$|id_rsa|.*\.pem$|.*\.p12$)' ; then
+            echo "Sensitive or local-data file detected in staged changes; refusing to commit."
+            exit 1
+          fi
+
+          git commit -m "$COMMIT_MESSAGE"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+      - name: Report result
+        run: |
+          echo "Julie package import workflow completed."
+          echo "Backend tests, Docker build, and Android debug APK build completed before the commit."
