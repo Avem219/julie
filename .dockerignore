@@ -1,0 +1,16 @@
+.git
+.github
+ANDROID
+IOS
+MACOS
+WINDOWS
+SHARED
+BACKEND/docs
+BACKEND/e2e
+BACKEND/prisma
+BACKEND/.env
+BACKEND/data
+BACKEND/uploads
+**/node_modules
+**/.gradle
+**/build

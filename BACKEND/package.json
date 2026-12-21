@@ -1,0 +1,19 @@
+{
+  "name": "julie-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Julie API and application server (Node.js >=22.18; zero npm dependencies).",
+  "scripts": {
+    "start": "node server/index.ts",
+    "dev": "node --watch server/index.ts",
+    "seed": "node server/cli.ts seed-dev",
+    "make-admin": "node server/cli.ts make-admin",
+    "backup": "node server/cli.ts backup",
+    "test": "node --test --test-force-exit \"src/**/*.test.ts\" \"server/**/*.test.ts\"",
+    "test:unit": "node --test --test-force-exit \"src/**/*.test.ts\""
+  },
+  "engines": {
+    "node": ">=22.18"
+  }
+}

@@ -1,0 +1,30 @@
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+BACKEND/.env
+BACKEND/.env.*
+!BACKEND/.env.example
+
+# Runtime data and uploads
+BACKEND/data/
+BACKEND/uploads/
+*.db
+*.db-*
+
+# Node/build output
+node_modules/
+coverage/
+dist/
+
+# Android/Gradle output
+.gradle/
+**/.gradle/
+**/build/
+local.properties
+*.jks
+*.keystore
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
