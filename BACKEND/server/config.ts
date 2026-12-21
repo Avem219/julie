@@ -1,4 +1,3 @@
-
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { providerFromEnv, type AIProvider } from './ai.ts';
@@ -10,8 +9,8 @@ export type Config = {
   secureCookies: boolean;
   trustProxy: boolean;
   apiKeyPepper: string;
-  bootstrapAdminToken: string | null;
   paymentWebhookSecret: string | null;
+  bootstrapAdminToken?: string | null;
   ai: AIProvider | null;
   loginRateLimitPerMin: number;
   apiRateLimitPerMin: number;
@@ -24,8 +23,10 @@ function devPepper(): string {
   if (existsSync(f)) return readFileSync(f, 'utf8').trim();
 
   mkdirSync('./data', { recursive: true });
+
   const p = randomBytes(32).toString('hex');
   writeFileSync(f, p, { mode: 0o600 });
+
   return p;
 }
 
@@ -39,6 +40,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     if (prod) {
       throw new Error('API_KEY_HASH_PEPPER is required in production');
     }
+
     pepper = devPepper();
   }
 
@@ -65,8 +67,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     secureCookies: prod,
     trustProxy: env.TRUST_PROXY === '1',
     apiKeyPepper: pepper,
-    bootstrapAdminToken,
     paymentWebhookSecret: secret,
+    bootstrapAdminToken,
     ai: providerFromEnv(env),
     loginRateLimitPerMin: 10,
     apiRateLimitPerMin: 300,
