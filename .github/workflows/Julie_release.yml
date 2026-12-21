@@ -1,0 +1,259 @@
+name: Julie - Import, Verify and Commit
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive:
+        description: ZIP filename uploaded to the repository root
+        required: true
+        default: Julie_Final_Verified_Source_Package_2026-12-20.zip
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: julie-import-verify-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  import-verify-commit:
+    name: Import, test, build and commit Julie
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Validate and safely extract Julie ZIP
+        shell: bash
+        env:
+          ARCHIVE: ${{ inputs.archive }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import stat
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          archive_name = os.environ["ARCHIVE"]
+          archive = Path(archive_name)
+
+          # Only accept a ZIP filename in the repository root.
+          if archive.name != archive_name or archive.suffix.lower() != ".zip":
+              raise SystemExit("Enter only a .zip filename located in the repository root.")
+          if not archive.is_file():
+              raise SystemExit(f"ZIP not found in repository root: {archive_name}")
+
+          root = Path.cwd().resolve()
+          required_files = {
+              "BACKEND/package.json",
+              "BACKEND/server/index.ts",
+              "BACKEND/src/lib/storage/upload-validation.ts",
+              "WEB/public/index.html",
+              "ANDROID/JulieAndroid/app/build.gradle.kts",
+              "Dockerfile",
+          }
+          required_roots = {"BACKEND", "WEB", "ANDROID", "SHARED"}
+          excluded_workflows = {
+              ".github/workflows/ci.yml",
+              ".github/workflows/julie-release.yml",
+              ".github/workflows/mai v6:n.yml",
+          }
+          blocked_directories = {
+              ".git", "node_modules", ".next", "dist", "build",
+              ".gradle", "uploads", "data"
+          }
+          blocked_suffixes = {".db", ".sqlite", ".sqlite3", ".pem", ".p12"}
+
+          with zipfile.ZipFile(archive) as zf:
+              infos = zf.infolist()
+              if len(infos) > 10000:
+                  raise SystemExit("ZIP contains too many entries; refusing extraction.")
+              total_size = sum(info.file_size for info in infos)
+              if total_size > 300 * 1024 * 1024:
+                  raise SystemExit("ZIP expands beyond the 300 MB safety limit.")
+              bad_entry = zf.testzip()
+              if bad_entry:
+                  raise SystemExit(f"ZIP integrity check failed at: {bad_entry}")
+
+              normalized_names = set()
+              top_levels = set()
+              for info in infos:
+                  raw = info.filename.replace("\\", "/")
+                  if "\x00" in raw:
+                      raise SystemExit("ZIP contains an invalid filename.")
+                  rel = PurePosixPath(raw)
+                  if rel.is_absolute() or not rel.parts or ".." in rel.parts:
+                      raise SystemExit(f"Unsafe ZIP path rejected: {raw}")
+                  normalized = rel.as_posix().rstrip("/")
+                  if normalized:
+                      normalized_names.add(normalized)
+                      top_levels.add(rel.parts[0])
+
+              missing_roots = required_roots - top_levels
+              if missing_roots:
+                  raise SystemExit(
+                      "Wrong ZIP layout. Missing top-level folders: "
+                      + ", ".join(sorted(missing_roots))
+                  )
+              missing_files = required_files - normalized_names
+              if missing_files:
+                  raise SystemExit(
+                      "The ZIP is incomplete. Missing required files: "
+                      + ", ".join(sorted(missing_files))
+                  )
+
+              extracted = 0
+              for info in infos:
+                  raw = info.filename.replace("\\", "/")
+                  rel = PurePosixPath(raw)
+                  normalized = rel.as_posix().rstrip("/")
+                  if not normalized:
+                      continue
+
+                  # Do not replace this workflow or introduce a second CI workflow.
+                  if normalized in excluded_workflows:
+                      continue
+
+                  # Exclude generated/runtime data, but deliberately DO NOT exclude
+                  # directories named "storage": BACKEND/src/lib/storage is source code.
+                  if any(part in blocked_directories for part in rel.parts):
+                      continue
+                  if any(
+                      part == ".env" or (part.startswith(".env.") and part != ".env.example")
+                      for part in rel.parts
+                  ):
+                      continue
+                  if PurePosixPath(normalized).suffix.lower() in blocked_suffixes:
+                      continue
+
+                  mode = info.external_attr >> 16
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"Symbolic link rejected: {raw}")
+
+                  destination = (root / Path(*rel.parts)).resolve()
+                  if destination != root and root not in destination.parents:
+                      raise SystemExit(f"ZIP path escapes repository: {raw}")
+
+                  if info.is_dir():
+                      destination.mkdir(parents=True, exist_ok=True)
+                      continue
+
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  with zf.open(info) as source, destination.open("wb") as target:
+                      target.write(source.read())
+                  extracted += 1
+
+          # Confirm the most commonly lost file survived extraction.
+          if not (root / "BACKEND/src/lib/storage/upload-validation.ts").is_file():
+              raise SystemExit("Extraction failed: upload-validation.ts is missing.")
+
+          print(f"Validated and extracted {extracted} Julie source files from {archive_name}.")
+          PY
+
+      - name: Verify repository layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f BACKEND/package.json
+          test -f BACKEND/server/index.ts
+          test -f BACKEND/src/lib/storage/upload-validation.ts
+          test -f WEB/public/index.html
+          test -f ANDROID/JulieAndroid/app/build.gradle.kts
+          test -f Dockerfile
+          test -d SHARED
+          echo "Julie source layout verified."
+
+      - name: Set up Node.js 22.18
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22.18.0
+
+      - name: Verify Node version
+        run: node --version
+
+      - name: Run complete backend test suite
+        working-directory: BACKEND
+        run: npm test
+
+      - name: Build Docker image
+        run: docker build --tag julie-ci:${{ github.run_id }} .
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK platform and build tools
+        run: sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+
+      - name: Build Android debug APK
+        run: gradle --no-daemon -p ANDROID/JulieAndroid assembleDebug
+
+      - name: Verify APK exists
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="ANDROID/JulieAndroid/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          ls -lh "$APK"
+
+      - name: Upload Android debug APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: julie-android-debug-apk-${{ github.run_number }}
+          path: ANDROID/JulieAndroid/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Remove obsolete import workflow
+        run: rm -f -- ".github/workflows/mai v6:n.yml"
+
+      - name: Commit verified Julie source
+        shell: bash
+        env:
+          ARCHIVE: ${{ inputs.archive }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Keep the uploaded ZIP in the repository but do not add it to the source commit.
+          git add -A -- . ":(exclude)$ARCHIVE"
+          if git diff --cached --quiet; then
+            echo "No source changes to commit; all verification steps passed."
+          else
+            git commit -m "Import and verify Julie source package"
+            git push origin "HEAD:${BRANCH}"
+          fi
+
+      - name: Write final workflow summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Julie import and verification"
+            echo "- ZIP extraction and required-file validation: see step result above."
+            echo "- Backend test suite: see step result above."
+            echo "- Docker image build: see step result above."
+            echo "- Android debug APK build and artifact upload: see step result above."
+            echo "- Source commit: performed only after all build checks passed."
+            echo "- Android APK artifact: available in this workflow run's Artifacts section if upload succeeded."
+          } >> "$GITHUB_STEP_SUMMARY"
